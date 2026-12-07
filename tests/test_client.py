@@ -100,6 +100,18 @@ class CryptoTests(unittest.TestCase):
         frame = self.a.encrypt(new_b.client_id, b'new peer session')
         self.assertEqual(new_b.decrypt(frame)[1], b'new peer session')
 
+    def test_peer_update_with_same_key_and_fresh_salt_rekeys(self):
+        old_key = self.a.peers[self.b.client_id].key_send
+        old_frame = self.a.encrypt(self.b.client_id, b'old pair salt')
+        fresh_salt = os.urandom(16)
+        self.a.update_peer(self.b.client_id, self.b.public_key, fresh_salt)
+        self.b.update_peer(self.a.client_id, self.a.public_key, fresh_salt)
+        self.assertNotEqual(self.a.peers[self.b.client_id].key_send, old_key)
+        with self.assertRaises(AuthenticationError):
+            self.b.decrypt(old_frame)
+        fresh_frame = self.a.encrypt(self.b.client_id, b'fresh pair salt')
+        self.assertEqual(self.b.decrypt(fresh_frame)[1], b'fresh pair salt')
+
     def test_overflow_and_close(self):
         self.a.peers[self.b.client_id].seq_send = 2**64
         with self.assertRaises(ProtocolError):

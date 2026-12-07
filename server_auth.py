@@ -15,7 +15,7 @@ CONTROL_MAGIC = b'TP3C'
 PEER_UP = 1
 PEER_DOWN = 2
 CONTROL_DOMAIN = b'TP3-control-v1'
-PEER_UP_BODY = struct.Struct('!4sBQ16s32s')
+PEER_UP_BODY = struct.Struct('!4sBQ16s32s16s')
 PEER_DOWN_BODY = struct.Struct('!4sBQ16s')
 
 
@@ -79,12 +79,14 @@ def control_signing_material(unsigned_payload: bytes, recipient_id: bytes,
 
 def sign_peer_control(private_key: rsa.RSAPrivateKey, recipient_id: bytes,
                       salt: bytes, sequence: int, operation: int,
-                      peer_id: bytes, public_key: bytes | None = None) -> bytes:
+                      peer_id: bytes, public_key: bytes | None = None,
+                      pair_salt: bytes | None = None) -> bytes:
     if operation == PEER_UP:
-        if public_key is None or len(public_key) != 32:
+        if (public_key is None or len(public_key) != 32
+                or pair_salt is None or len(pair_salt) != 16):
             raise ValueError('Chave pública de peer inválida')
         unsigned = PEER_UP_BODY.pack(
-            CONTROL_MAGIC, operation, sequence, peer_id, public_key)
+            CONTROL_MAGIC, operation, sequence, peer_id, public_key, pair_salt)
     elif operation == PEER_DOWN:
         unsigned = PEER_DOWN_BODY.pack(
             CONTROL_MAGIC, operation, sequence, peer_id)
@@ -102,7 +104,7 @@ def sign_peer_control(private_key: rsa.RSAPrivateKey, recipient_id: bytes,
 
 def verify_peer_control(payload: bytes, server_key: rsa.RSAPublicKey,
                         recipient_id: bytes, salt: bytes):
-    """Return (operation, sequence, peer_id, public_key-or-None) after verification."""
+    """Return operation, sequence, peer ID/key, and pair salt after verification."""
     signature_length = (server_key.key_size + 7) // 8
     if len(payload) < 5 + 8 + 16 + signature_length:
         raise AuthenticationError('Controle truncado')
@@ -114,13 +116,14 @@ def verify_peer_control(payload: bytes, server_key: rsa.RSAPublicKey,
         expected = PEER_UP_BODY.size
         if len(unsigned) != expected:
             raise AuthenticationError('Anúncio de peer inválido')
-        _, _, sequence, peer_id, public_key = PEER_UP_BODY.unpack(unsigned)
+        _, _, sequence, peer_id, public_key, pair_salt = PEER_UP_BODY.unpack(unsigned)
     elif operation == PEER_DOWN:
         expected = PEER_DOWN_BODY.size
         if len(unsigned) != expected:
             raise AuthenticationError('Remoção de peer inválida')
         _, _, sequence, peer_id = PEER_DOWN_BODY.unpack(unsigned)
         public_key = None
+        pair_salt = None
     else:
         raise AuthenticationError('Operação de controle desconhecida')
     digest = hashlib.sha256(
@@ -134,4 +137,4 @@ def verify_peer_control(payload: bytes, server_key: rsa.RSAPublicKey,
         )
     except InvalidSignature as exc:
         raise AuthenticationError('Assinatura de controle inválida') from exc
-    return operation, sequence, peer_id, public_key
+    return operation, sequence, peer_id, public_key, pair_salt

@@ -115,28 +115,24 @@ class NetworkClient:
             raise
 
         if body.startswith(CONTROL_MAGIC):
-            try:
-                operation, sequence, peer_bytes, public_key = verify_peer_control(
-                    body, self.server_key, self.client.client_id.bytes, self.salt)
-            except AuthenticationError:
-                pass
-            else:
-                if sequence <= self.last_control_seq:
-                    raise ProtocolError('Mensagem de controle repetida ou antiga')
-                peer_id = uuid.UUID(bytes=peer_bytes)
-                if peer_id == self.client.client_id or peer_id.version != 4:
-                    raise ProtocolError('ID de peer inválido no controle')
-                if operation == PEER_UP:
-                    if public_key is None:
-                        raise ProtocolError('Anúncio sem chave pública')
-                    self.client.update_peer(peer_id, public_key, self.salt)
-                    self.last_control_seq = sequence
-                    return 'peer_up', peer_id
-                if operation == PEER_DOWN:
-                    self.client.remove_peer(peer_id)
-                    self.last_control_seq = sequence
-                    return 'peer_down', peer_id
-                raise ProtocolError('Operação de controle inválida')
+            operation, sequence, peer_bytes, public_key, pair_salt = verify_peer_control(
+                body, self.server_key, self.client.client_id.bytes, self.salt)
+            if sequence <= self.last_control_seq:
+                raise ProtocolError('Mensagem de controle repetida ou antiga')
+            peer_id = uuid.UUID(bytes=peer_bytes)
+            if peer_id == self.client.client_id or peer_id.version != 4:
+                raise ProtocolError('ID de peer inválido no controle')
+            if operation == PEER_UP:
+                if public_key is None or pair_salt is None:
+                    raise ProtocolError('Anúncio incompleto de peer')
+                self.client.update_peer(peer_id, public_key, pair_salt)
+                self.last_control_seq = sequence
+                return 'peer_up', peer_id
+            if operation == PEER_DOWN:
+                self.client.remove_peer(peer_id)
+                self.last_control_seq = sequence
+                return 'peer_down', peer_id
+            raise ProtocolError('Operação de controle inválida')
 
         sender, plaintext = self.client.decrypt(body)
         return 'message', sender, plaintext

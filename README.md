@@ -30,6 +30,15 @@ em uma rede confiável, configure `TP3_HOST` e `TP3_PORT` conscientemente.
 O certificado público pinado é `server/server.crt`; distribua-o por um canal
 confiável e nunca distribua `server/server.key`.
 
+Iniciar um cliente de terminal (use um terminal por cliente):
+
+```powershell
+python chat_client.py
+```
+
+O chat aceita `/peers`, `/send UUID mensagem` e `/quit`. Para conectar a outro
+host ou usar outro pin: `python chat_client.py --host HOST --port PORT --pin CAMINHO_DO_CERTIFICADO`.
+
 Executar todos os testes unitários e de integração em memória:
 
 ```powershell
@@ -42,6 +51,7 @@ python -m unittest discover -v
 - `server_auth.py`: pin do certificado, handshake RSA-PSS e controles assinados.
 - `framing.py`: framing TCP com prefixo uint32 big-endian.
 - `network_client.py`: registro TCP, validação do servidor, controle de peers e envio/recepção E2E.
+- `chat_client.py`: interface de terminal para demonstração com vários clientes.
 - `server/servidor.py`: registro, rendezvous, validação e encaminhamento opaco.
 - `server/test_server.py`: testes de integração reais entre `NetworkClient` e servidor local.
 - `tests/test_client.py`: testes unitários de criptografia, framing e handshake.
@@ -54,14 +64,17 @@ O cliente registra `client_id` (UUID v4, 16 bytes) e chave pública X25519 raw
 4 bytes big-endian. O servidor responde com chave RSA DER, certificado X.509
 DER, assinatura e salt; o cliente exige pin exato do certificado.
 
-O material assinado é `pk_server_DER || pk_client || client_id || salt`.
+O material assinado é `pk_server_DER || pk_client || client_id || salt_srv`.
 O digest SHA-256 é assinado com RSA-PSS, MGF1-SHA256 e salt PSS de 32 bytes.
-Os registros de peers são assinados pelo servidor e vinculados ao cliente e ao
-salt da sessão, com sequência administrativa anti-replay.
+Cada controle de peer é assinado pelo servidor e vinculado ao cliente que o
+recebe, ao salt de handshake desse cliente e a uma sequência administrativa.
 
-Para cada par, os dois lados usam o mesmo salt da sessão do servidor. O segredo
-X25519 alimenta HKDF-Extract/HKDF-Expand; os rótulos `A2B` e `B2A` derivam
-chaves AES distintas. O menor UUID binário é A.
+Cada handshake recebe um salt novo. O salt da sessão do cliente que acabou de
+entrar é incluído nos anúncios `PEER_UP` assinados e usado pelos dois membros
+daquele par. Assim, pares diferentes podem ter salts diferentes, e a
+reconexão instala um salt e chaves novas. O segredo X25519 alimenta
+HKDF-Extract/HKDF-Expand; os rótulos `A2B` e `B2A` derivam chaves AES distintas.
+O menor UUID binário é A.
 
 Um frame E2E contém `nonce(12) || sender(16) || recipient(16) || seq(8) ||
 ciphertext || tag(16)`. O nonce é `IV_base(4) || seq(8)`, o AAD é

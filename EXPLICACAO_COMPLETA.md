@@ -12,8 +12,8 @@ chaves públicas efêmeras dos clientes. O certificado precisa ser previamente
 conhecido pelo cliente por um canal confiável.
 
 O sistema contém o núcleo criptográfico, um cliente TCP, o servidor relay,
-documentação e testes unitários e de integração. Não há interface gráfica nem
-um chat interativo pronto para uso.
+uma interface de chat de terminal, documentação e testes unitários e de
+integração. Não há interface gráfica.
 
 ## 2. Componentes e arquivos
 
@@ -74,9 +74,17 @@ Adapta o núcleo criptográfico à conexão TCP:
 - um lock serializa as escritas na conexão;
 - `close` encerra a conexão e descarta o estado do cliente.
 
-Uma aplicação de chat pode usar `receive_event` em uma tarefa assíncrona e
-chamar `send` para transmitir mensagens. O projeto não inclui ainda essa
-interface interativa.
+### `chat_client.py`
+
+Fornece uma interface de terminal para apresentação:
+
+- conecta usando o certificado público configurado como pin;
+- exibe o ID próprio e os peers que entram ou saem;
+- recebe mensagens e as decodifica como UTF-8;
+- envia mensagens com `/send UUID mensagem`;
+- lista os peers com `/peers` e encerra com `/quit`.
+
+Pode ser iniciado em mais de um terminal para conectar vários clientes.
 
 ### `server/servidor.py`
 
@@ -138,9 +146,14 @@ O segredo `Z_AB` não é enviado pela rede.
 
 ### Derivação das chaves simétricas
 
-Os dois clientes usam o mesmo `salt_srv` da época ativa do servidor:
+Cada handshake recebe um `salt_srv` aleatório e novo. Quando um cliente entra,
+o servidor inclui o salt desse registro nos anúncios assinados aos dois membros
+de cada novo par. Assim, os dois lados usam o mesmo salt para aquele par.
+Pares anteriores mantêm seu salt enquanto as sessões permanecem ativas. Em uma
+reconexão, o novo handshake e a nova chave X25519 resultam em novo estado E2E.
 
-1. `PRK = HMAC-SHA256(salt_srv, Z_AB)` (HKDF-Extract).
+1. `PRK = HMAC-SHA256(pair_salt, Z_AB)` (HKDF-Extract), onde `pair_salt` é o
+   salt do handshake do cliente que entrou no par e foi distribuído em `PEER_UP`.
 2. HKDF-Expand com `info = "A2B"` deriva uma chave AES de 16 bytes.
 3. HKDF-Expand com `info = "B2A"` deriva outra chave AES de 16 bytes.
 4. O UUID binário menor define A e o maior define B, de modo que ambos atribuam
@@ -203,9 +216,11 @@ O corpo contém:
 - contador administrativo de 64 bits;
 - UUID do peer;
 - chave pública X25519 de 32 bytes quando a operação é `PEER_UP`;
+- salt de 16 bytes do handshake que iniciou o par, também em `PEER_UP`;
 - assinatura RSA-PSS do servidor.
 
-A assinatura cobre também o UUID destinatário do controle e o salt da sessão.
+A assinatura cobre também o UUID destinatário do controle e o salt de handshake
+desse destinatário. No `PEER_UP`, cobre o salt do par e a chave anunciada.
 O cliente verifica a assinatura e rejeita contadores repetidos ou antigos antes
 de instalar ou remover um peer.
 
@@ -281,9 +296,9 @@ metadados.
   qual pessoa controla um cliente.
 - **Pin:** a segurança do handshake depende da distribuição inicial confiável
   de `server.crt`.
-- **Salt compartilhado:** as sessões ativas usam o mesmo salt para que clientes
-  consigam derivar as mesmas chaves do par. O salt não é uma chave secreta; a
-  proteção principal vem do segredo X25519.
+- **Salt compartilhado por par:** os membros usam o mesmo salt anunciado pelo
+  servidor no controle assinado. O salt não é uma chave secreta; a proteção
+  principal vem do segredo X25519.
 - **Forward secrecy:** as chaves X25519 são efêmeras e novas em reconexões, mas
   não há ratchet. Capturar a chave privada efêmera de uma sessão ativa pode
   comprometer as mensagens daquela sessão.
@@ -313,11 +328,15 @@ Executar a demo local em memória:
 python demo.py
 ```
 
-Iniciar o servidor:
+Executar o servidor e abrir clientes interativos em terminais separados:
 
 ```powershell
 python -m server.servidor
+python chat_client.py
 ```
+
+Use `/peers` para listar os IDs conectados, `/send UUID mensagem` para enviar e
+`/quit` para sair. Para outro servidor, use `--host`, `--port` e `--pin`.
 
 Executar todos os testes:
 
@@ -353,20 +372,51 @@ Os testes integrados verificam:
 Um teste automatizado não substitui a demonstração oral nem prova segurança
 formal; ele registra que cenários específicos foram executados com sucesso.
 
-## 11. Roteiro sugerido para apresentação
+## 11. Matriz de conformidade com o texto do trabalho
+
+| Requisito | Situação no projeto | Evidência / observação |
+|---|---|---|
+| Servidor como relay sem decifrar mensagens | Atendido | `server/servidor.py` encaminha o frame original e não possui chaves AES E2E. |
+| UUID v4 binário de 16 bytes | Atendido | Validado no cliente e no registro do servidor. |
+| Chave efêmera X25519 raw de 32 bytes | Atendido | Gerada localmente pelo cliente; somente a chave pública é enviada. |
+| Certificado RSA autoassinado pinado | Atendido com configuração | O cliente compara fingerprints; o pin precisa ser distribuído por canal confiável. |
+| RSA-PSS/SHA-256 no handshake | Atendido com convenção de serialização | A assinatura e a validação são RSA-PSS/SHA-256. O PDF chama `pk_server` de raw bytes, mas não define um formato raw para uma chave RSA; o projeto usa DER SubjectPublicKeyInfo e verifica que corresponde à chave do certificado. |
+| HKDF-SHA256 com rótulos `A2B` e `B2A` | Atendido com convenção de salt por par | Como cada cliente recebe um `salt_srv` diferente, o projeto escolhe o salt do cliente que inicia o par e o distribui aos dois lados no controle assinado `PEER_UP`. |
+| AES-128-GCM, AAD e tag de 16 bytes | Atendido | AAD é `sender_id || recipient_id || seq_no`; ciphertext e tag são transportados no frame. |
+| Nonce de 12 bytes e contador por direção | Atendido | Prefixo IV aleatório de 4 bytes mais contador uint64 big-endian. O receptor aprende/fixa o prefixo após autenticar a primeira mensagem. |
+| Limite de 4096 bytes e frame de 68–4164 bytes | Atendido | Verificado pelo cliente e pelo servidor. |
+| Framing TCP com prefixo uint32 big-endian | Atendido | Leitura exata, limites e testes de frames fragmentados/inválidos. |
+| Tratamento de limite de clientes | Atendido | O servidor limita a 50 sessões simultâneas e rejeita registros quando atinge a capacidade. |
+| Distribuição de peers | Atendido com extensão autenticada | Anúncios e remoções são controles RSA-PSS assinados, com contador administrativo por conexão. |
+| Anti-replay | Atendido pelo destinatário | O receptor rejeita sequência repetida/antiga e atualiza estado somente após validar GCM. O servidor não confia em contadores que não consegue autenticar. |
+| Bitflip e framing inválido | Cobertos por testes | Testes de integração confirmam rejeição do bitflip e fechamento diante de framing inválido. |
+| Reconexão com o mesmo UUID | Atendido | Sessão ativa duplicada é rejeitada; após desconexão, handshake novo gera chave X25519 e salt novos. O controle assinado atualiza os peers. |
+| Política de logs | Atendida | Logs não exibem endereços de rede, chave privada, segredo ECDH, salts, nonces nem conteúdo das mensagens; registram eventos, IDs abreviados, tamanhos e razões de rejeição. |
+| Apresentação com clientes interativos | Disponível | `chat_client.py` permite conectar clientes em terminais separados e trocar mensagens. |
+
+O PDF pede `pk_server` em raw bytes, mas não especifica uma codificação raw
+para chaves RSA; também não esclarece qual salt de handshake deve ser usado
+quando clientes distintos têm salts diferentes. O projeto fixa DER
+SubjectPublicKeyInfo e usa o salt do cliente que inicia cada par, distribuído
+sob assinatura nos controles. São convenções de interoperabilidade: devem ser
+explicadas na apresentação e alinhadas com o professor caso ele exija outra
+serialização ou política de salt.
+
+## 12. Roteiro sugerido para apresentação
 
 1. Explicar a arquitetura: clientes cifram e o servidor apenas encaminha.
 2. Mostrar X25519/ECDH e explicar que o segredo compartilhado não trafega pela
    rede.
 3. Explicar HKDF e a derivação de duas chaves AES direcionais.
 4. Mostrar o frame, o nonce, o AAD e a tag do AES-GCM.
-5. Demonstrar duas conexões e uma mensagem E2E no teste integrado.
+5. Iniciar o servidor e dois clientes em terminais; usar `/peers` e enviar uma
+   mensagem E2E com `/send UUID mensagem`.
 6. Mostrar o teste de bitflip e explicar por que a tag é rejeitada.
 7. Mostrar o replay e o framing inválido e explicar quem os rejeita.
 8. Explicar o pin do certificado, a assinatura dos controles e a necessidade
    de proteger a chave privada.
 9. Declarar os limites: metadados visíveis, confiança no servidor como diretório,
-   ausência de autenticação humana, ratchet e interface interativa.
+    ausência de autenticação humana e ratchet.
 
 Os comandos principais para rodar a suíte integrada são:
 

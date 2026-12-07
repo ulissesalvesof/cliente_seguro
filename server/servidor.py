@@ -35,7 +35,6 @@ KEY_FILE = Path(__file__).resolve().with_name('server.key')
 
 sessions: dict[bytes, dict[str, Any]] = {}
 session_lock = asyncio.Lock()
-current_server_salt = os.urandom(SALT_LENGTH)
 
 
 def _log(level: str, message: str):
@@ -142,7 +141,9 @@ def _sign_handshake(private_key: rsa.RSAPrivateKey, public_key_der: bytes,
 
 
 async def _send_peer_control(recipient_id: bytes, operation: int, peer_id: bytes,
-                             public_key: bytes | None, private_key: rsa.RSAPrivateKey):
+                             public_key: bytes | None,
+                             private_key: rsa.RSAPrivateKey,
+                             pair_salt: bytes | None = None):
     recipient = sessions.get(recipient_id)
     if recipient is None:
         return
@@ -157,6 +158,7 @@ async def _send_peer_control(recipient_id: bytes, operation: int, peer_id: bytes
         operation,
         peer_id,
         public_key,
+        pair_salt,
     )
     recipient['seq_send'] += 1
     await _write_session(recipient, payload)
@@ -169,15 +171,26 @@ async def notify_peers_and_share_keys(new_client_id: bytes,
         if peer_id == new_client_id:
             continue
         await _send_peer_control(
-            peer_id, PEER_UP, new_client_id, new_session['public_key'], private_key)
+            peer_id,
+            PEER_UP,
+            new_client_id,
+            new_session['public_key'],
+            private_key,
+            new_session['salt'],
+        )
         await _send_peer_control(
-            new_client_id, PEER_UP, peer_id, peer_session['public_key'], private_key)
+            new_client_id,
+            PEER_UP,
+            peer_id,
+            peer_session['public_key'],
+            private_key,
+            new_session['salt'],
+        )
 
 
 async def perform_handshake(reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
                             private_key: rsa.RSAPrivateKey,
                             cert: x509.Certificate) -> bytes:
-    global current_server_salt
     registration = await _read_frame(reader, MAX_HANDSHAKE_FRAME,
                                      MAX_HANDSHAKE_FRAME)
     client_id, client_key = registration[:16], registration[16:]
@@ -200,9 +213,7 @@ async def perform_handshake(reader: asyncio.StreamReader, writer: asyncio.Stream
             raise ProtocolError('Capacidade máxima de clientes atingida')
         if client_id in sessions:
             raise ProtocolError('client_id já possui uma sessão ativa')
-        if not sessions:
-            current_server_salt = os.urandom(SALT_LENGTH)
-        salt = current_server_salt
+        salt = os.urandom(SALT_LENGTH)
         signature = _sign_handshake(
             private_key, public_key_der, client_key, client_id, salt)
         response = (
@@ -228,9 +239,6 @@ async def handle_e2e_traffic(reader: asyncio.StreamReader, client_id: bytes):
     while True:
         frame = await _read_frame(
             reader, MAX_E2E_FRAME, MIN_E2E_FRAME, timeout=None)
-        session = sessions.get(client_id)
-        if session is None:
-            raise ProtocolError('Sessão não está mais ativa')
         sender_id = frame[12:28]
         recipient_id = frame[28:44]
         sequence = struct.unpack('!Q', frame[44:52])[0]
@@ -238,10 +246,13 @@ async def handle_e2e_traffic(reader: asyncio.StreamReader, client_id: bytes):
             raise AuthenticationError('sender_id não corresponde à conexão autenticada')
         if frame[4:12] != struct.pack('!Q', sequence):
             raise ProtocolError('Nonce inconsistente com a sequência')
-        if recipient_id == client_id or recipient_id not in sessions:
-            raise ProtocolError('Destinatário desconhecido ou inválido')
-        recipient = sessions[recipient_id]
-        await _write_session(recipient, frame)
+        async with session_lock:
+            if client_id not in sessions:
+                raise ProtocolError('Sessão não está mais ativa')
+            if recipient_id == client_id or recipient_id not in sessions:
+                raise ProtocolError('Destinatário desconhecido ou inválido')
+            recipient = sessions[recipient_id]
+            await _write_session(recipient, frame)
         _log('*', f'Relay E2E {len(frame)} bytes; {client_id.hex()[:8]} -> {recipient_id.hex()[:8]}; seq={sequence}.')
 
 
@@ -264,18 +275,21 @@ async def _remove_session(client_id: bytes, writer: asyncio.StreamWriter,
 async def client_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
                          private_key: rsa.RSAPrivateKey, cert: x509.Certificate):
     client_id = None
-    address = writer.get_extra_info('peername')
-    _log('*', f'Conexão recebida de {address}.')
+    _log('*', 'Nova conexão recebida.')
     try:
         client_id = await perform_handshake(reader, writer, private_key, cert)
-        await notify_peers_and_share_keys(client_id, private_key)
+        async with session_lock:
+            await notify_peers_and_share_keys(client_id, private_key)
         await handle_e2e_traffic(reader, client_id)
     except ProtocolError as exc:
-        _log('!', f'Conexão rejeitada ({client_id.hex()[:8] if client_id else address}): {exc}.')
+        label = client_id.hex()[:8] if client_id else 'handshake'
+        _log('!', f'Conexão rejeitada ({label}): {exc}.')
     except (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError):
-        _log('*', f'Conexão encerrada ({client_id.hex()[:8] if client_id else address}).')
+        label = client_id.hex()[:8] if client_id else 'handshake'
+        _log('*', f'Conexão encerrada ({label}).')
     except Exception as exc:
-        _log('-', f'Erro na sessão ({client_id.hex()[:8] if client_id else address}): {exc}.')
+        label = client_id.hex()[:8] if client_id else 'handshake'
+        _log('-', f'Erro na sessão ({label}): {exc}.')
     finally:
         try:
             if client_id is not None:

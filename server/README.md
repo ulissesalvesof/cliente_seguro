@@ -27,8 +27,10 @@ o certificado público; instale uma cópia confiável de `server.crt` no cliente
    e salt, em uma resposta TCP enquadrada.
 3. O cliente verifica o pin e a assinatura sobre
    `SHA256(pk_server_DER || pk_client || client_id || salt)`.
-4. Anúncios e remoções de peers são assinados e vinculados ao cliente destinatário,
-   ao salt da sessão e a um contador monotônico.
+4. Cada handshake recebe um salt aleatório novo. Anúncios e remoções de peers
+   são assinados e vinculados ao cliente destinatário, ao salt da sessão do
+   destinatário e a um contador monotônico. `PEER_UP` também leva o salt da
+   sessão que iniciou aquele par, para que ambos derivem as mesmas chaves.
 5. O servidor valida tamanho, remetente associado à conexão, destinatário ativo
    e consistência estrutural de nonce/contador antes de encaminhar o frame.
 6. Desconexão remove a sessão e envia anúncio assinado de remoção aos peers.

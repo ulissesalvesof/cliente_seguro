@@ -50,6 +50,11 @@ class ServerIntegrationTests(unittest.IsolatedAsyncioTestCase):
                          ('peer_up', self.b.client.client_id))
         self.assertEqual(await self.b.receive_event(),
                          ('peer_up', self.a.client.client_id))
+        self.assertNotEqual(self.a.salt, self.b.salt)
+        self.assertEqual(
+            self.a.client.peers[self.b.client.client_id].key_send,
+            self.b.client.peers[self.a.client.client_id].key_recv,
+        )
 
     async def asyncTearDown(self):
         await self.a.close()
@@ -113,6 +118,8 @@ class ServerIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_reconnect_with_same_id_replaces_peer_keys(self):
         client_id = self.a.client.client_id
         old_public_key = self.a.client.public_key
+        old_salt = self.a.salt
+        old_key = self.b.client.peers[client_id].key_recv
         old_frame = self.a.client.encrypt(self.b.client.client_id, b'old session')
         await self.a.close()
         for _ in range(50):
@@ -124,11 +131,14 @@ class ServerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.a = await NetworkClient.connect(
             '127.0.0.1', self.port, self.pin, client_id=client_id)
         self.assertNotEqual(self.a.client.public_key, old_public_key)
+        self.assertNotEqual(self.a.salt, old_salt)
         self.assertEqual(await self.b.receive_event(), ('peer_up', client_id))
         self.assertEqual(
             await self.a.receive_event(),
             ('peer_up', self.b.client.client_id),
         )
+        self.assertNotEqual(
+            self.b.client.peers[client_id].key_recv, old_key)
         with self.assertRaises(AuthenticationError):
             self.b.client.decrypt(old_frame)
         await self.a.send(self.b.client.client_id, b'new session')
@@ -161,6 +171,15 @@ class ServerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         bad_pin = b'not a certificate'
         with self.assertRaises(AuthenticationError):
             await NetworkClient.connect('127.0.0.1', self.port, bad_pin)
+
+    async def test_duplicate_active_client_id_is_rejected(self):
+        reader, writer = await asyncio.open_connection('127.0.0.1', self.port)
+        registration = self.a.client.client_id.bytes + self.b.client.public_key
+        writer.write(pack_frame(registration, 48))
+        await writer.drain()
+        self.assertEqual(await asyncio.wait_for(reader.read(), 2), b'')
+        writer.close()
+        await writer.wait_closed()
 
 
 if __name__ == '__main__':

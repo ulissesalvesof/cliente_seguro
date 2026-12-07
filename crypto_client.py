@@ -32,6 +32,7 @@ class AuthenticationError(ProtocolError):
 @dataclass(repr=False)
 class Peer:
     public_key: bytes
+    salt: bytes
     key_send: bytes
     key_recv: bytes
     iv_send: bytes
@@ -79,12 +80,13 @@ class Client:
         b2a = HKDFExpand(algorithm=hashes.SHA256(), length=16, info=b'B2A').derive(prk)
         send, recv = (a2b, b2a) if self.client_id.bytes < peer_id.bytes else (b2a, a2b)
         # secret e prk não são armazenados. Python não garante apagamento físico.
-        return Peer(public_key, send, recv, os.urandom(4))
+        return Peer(public_key, salt, send, recv, os.urandom(4))
 
     def update_peer(self, peer_id: uuid.UUID, public_key: bytes, salt: bytes):
         """Instala uma nova sessão autenticada de peer sem reutilizar estado antigo."""
         existing = self.peers.get(peer_id)
-        if existing is not None and existing.public_key == public_key:
+        if (existing is not None and existing.public_key == public_key
+                and existing.salt == salt):
             return
         if self._private is None:
             raise ProtocolError('Sessão encerrada')
