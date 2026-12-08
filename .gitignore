@@ -2,3 +2,7 @@
 __pycache__/
 *.py[cod]
 server/server.key
+server/fullchain.pem
+server/privkey.pem
+credentials*.json
+client_secret*.json

@@ -1,7 +1,8 @@
-# Mensageria segura E2E — Trabalho Prático 3
+# Mensageria segura E2E — Trabalhos Práticos 3 e 4
 
-Implementação em Python 3.11+ do núcleo criptográfico, cliente TCP e relay
-servidor. O servidor encaminha os frames E2E sem decifrá-los.
+Implementação em Python 3.11+ de mensageria E2E com canal TLS 1.3 autenticado
+por certificado e login Google OIDC com Authorization Code + PKCE. O servidor
+valida usuários e encaminha os frames E2E sem decifrá-los.
 
 ## Instalação e execução
 
@@ -19,25 +20,58 @@ Demo criptográfica local (sem rede):
 python demo.py
 ```
 
+## Configuração de produção
+
+O servidor exige um certificado válido para seu domínio, por exemplo, emitido
+pelo Let's Encrypt. Configure `TP4_TLS_CERT_FILE` com `fullchain.pem`,
+`TP4_TLS_KEY_FILE` com `privkey.pem`, e `TP4_GOOGLE_CLIENT_ID` com o ID da
+aplicação OAuth criada no Google Cloud. Não há fallback para TCP sem TLS.
+O servidor deve ser acessível pelo domínio coberto pelo certificado.
+
+Exemplo em Linux depois de instalar o Certbot e apontar o DNS do domínio para
+o servidor:
+
+```sh
+sudo certbot certonly --standalone -d chat.seudominio.com
+export TP4_TLS_CERT_FILE=/etc/letsencrypt/live/chat.seudominio.com/fullchain.pem
+export TP4_TLS_KEY_FILE=/etc/letsencrypt/live/chat.seudominio.com/privkey.pem
+export TP4_GOOGLE_CLIENT_ID="seu-client-id.apps.googleusercontent.com"
+export TP3_HOST=0.0.0.0
+```
+
+No Google Cloud, crie um cliente OAuth do tipo **Desktop app**, configure a
+tela de consentimento e os usuários de teste, e baixe o JSON de credenciais.
+Não envie esse arquivo junto com o código. O cliente abre o navegador e usa
+Authorization Code + PKCE; o servidor valida o ID Token contra as chaves
+oficiais do Google, `aud`, `iss`, `exp`, `iat`, nonce e `email_verified`.
+
+O certificado TLS e o certificado RSA interno do protocolo TP3 têm funções
+separadas. TLS autentica o domínio pela cadeia pública e pelo hostname; o
+cliente também continua verificando o certificado RSA interno pinado em
+`server/server.crt`, que deve ser obtido por canal confiável. Nunca distribua
+`server/server.key`.
+
 Iniciar o servidor:
 
 ```powershell
 python -m server.servidor
 ```
 
-Por padrão, o servidor escuta apenas em `127.0.0.1:8888`. Para disponibilizá-lo
-em uma rede confiável, configure `TP3_HOST` e `TP3_PORT` conscientemente.
-O certificado público pinado é `server/server.crt`; distribua-o por um canal
-confiável e nunca distribua `server/server.key`.
+Por padrão, o servidor escuta em `127.0.0.1:8888` e procura
+`server/fullchain.pem` e `server/privkey.pem`. Configure `TP4_TLS_CERT_FILE` e
+`TP4_TLS_KEY_FILE` para os caminhos reais do certificado Let's Encrypt. Configure
+`TP3_HOST` e `TP3_PORT` para a interface e porta desejadas.
 
 Iniciar um cliente de terminal (use um terminal por cliente):
 
 ```powershell
-python chat_client.py
+python chat_client.py --host chat.seudominio.com --oauth-client credentials.json
 ```
 
 O chat aceita `/peers`, `/send UUID mensagem` e `/quit`. Para conectar a outro
 host ou usar outro pin: `python chat_client.py --host HOST --port PORT --pin CAMINHO_DO_CERTIFICADO`.
+Para testes com CA local, `--ca-file` adiciona uma autoridade confiável sem
+desativar verificação de hostname/certificado.
 
 Executar todos os testes unitários e de integração em memória:
 
@@ -54,7 +88,10 @@ python -m unittest discover -v
 - `chat_client.py`: interface de terminal para demonstração com vários clientes.
 - `server/servidor.py`: registro, rendezvous, validação e encaminhamento opaco.
 - `server/test_server.py`: testes de integração reais entre `NetworkClient` e servidor local.
+- `oidc_auth.py`: login Google OAuth Authorization Code + PKCE e validação do ID Token/JWKS.
+- `tls_config.py`: configuração TLS 1.3 com validação da cadeia e do hostname.
 - `tests/test_client.py`: testes unitários de criptografia, framing e handshake.
+- `tests/test_oidc_auth.py`: testes do fluxo PKCE e das claims validadas pelo servidor.
 - `INTEGRACAO.md`: especificação do protocolo compartilhado.
 
 ## Protocolo implementado

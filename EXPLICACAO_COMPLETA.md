@@ -6,10 +6,10 @@ Este projeto implementa um sistema de mensageria com criptografia ponta a ponta
 (E2E). O cliente cifra a mensagem antes de enviá-la; o servidor encaminha os
 bytes ao destinatário sem conhecer as chaves AES e sem decifrar o conteúdo.
 
-O servidor ainda participa do estabelecimento de confiança: apresenta uma
-identidade RSA autenticada por certificado, assina o handshake e distribui as
-chaves públicas efêmeras dos clientes. O certificado precisa ser previamente
-conhecido pelo cliente por um canal confiável.
+O canal cliente-servidor exige TLS 1.3 com certificado de domínio confiável e
+validação de hostname. Antes do registro, o servidor autentica a conta Google
+via OIDC. O servidor ainda apresenta uma identidade RSA interna pinada, assina
+o handshake e distribui as chaves públicas efêmeras dos clientes.
 
 O sistema contém o núcleo criptográfico, um cliente TCP, o servidor relay,
 uma interface de chat de terminal, documentação e testes unitários e de
@@ -65,8 +65,8 @@ transforma leitura incompleta em erro de protocolo. `pack_frame` e
 
 Adapta o núcleo criptográfico à conexão TCP:
 
-- `NetworkClient.connect` abre a conexão, registra o UUID e a chave X25519,
-  interpreta a resposta do servidor e valida certificado e assinatura;
+- `NetworkClient.connect` exige TLS 1.3 e valida a cadeia/hostname, executa o
+  login OIDC, registra o UUID e a chave X25519 e valida o handshake RSA interno;
 - `send` cifra a mensagem usando o peer e envia o frame;
 - `receive_event` recebe um anúncio de peer, uma remoção ou uma mensagem E2E;
 - anúncios e remoções só alteram o estado do cliente depois de validar a
@@ -78,7 +78,8 @@ Adapta o núcleo criptográfico à conexão TCP:
 
 Fornece uma interface de terminal para apresentação:
 
-- conecta usando o certificado público configurado como pin;
+- abre o login Google no navegador, conecta ao domínio TLS e verifica o
+  certificado RSA interno configurado como pin;
 - exibe o ID próprio e os peers que entram ou saem;
 - recebe mensagens e as decodifica como UTF-8;
 - envia mensagens com `/send UUID mensagem`;
@@ -88,9 +89,14 @@ Pode ser iniciado em mais de um terminal para conectar vários clientes.
 
 ### `server/servidor.py`
 
-Implementa o servidor TCP:
+Implementa o servidor TLS:
 
 - carrega a identidade RSA e o certificado ou os gera se ambos não existirem;
+- exige um certificado de servidor TLS 1.3 fornecido por uma AC confiável;
+- emite um nonce de autenticação e só registra clientes após validar o ID Token
+  Google com as chaves JWKS, audiência, emissor, expiração, `iat`, nonce e
+  `email_verified`;
+- associa `google_sub`, e-mail verificado e nome à sessão em memória;
 - limita o número de clientes ativos e verifica o tamanho dos frames;
 - registra UUID e chave pública X25519;
 - assina o handshake e os controles de atualização dos peers;
@@ -102,11 +108,22 @@ Implementa o servidor TCP:
 - remove a sessão e notifica os peers quando a conexão termina.
 
 O servidor padrão escuta em `127.0.0.1:8888`. Variáveis de ambiente
-`TP3_HOST` e `TP3_PORT` permitem configurar endereço e porta.
+`TP3_HOST` e `TP3_PORT` permitem configurar endereço e porta. `TP4_TLS_CERT_FILE`,
+`TP4_TLS_KEY_FILE` e `TP4_GOOGLE_CLIENT_ID` são obrigatórios para o servidor.
+
+### `oidc_auth.py` e `tls_config.py`
+
+`oidc_auth.py` implementa Authorization Code + PKCE S256 com callback local,
+escopos `openid email profile` e validação de ID Token Google via JWKS. O
+servidor exige token emitido há no máximo 10 minutos.
+`tls_config.py` constrói contextos TLS 1.3; o cliente usa as CAs confiáveis do
+sistema e valida o hostname, e uma CA adicional só pode ser adicionada para
+testes sem desligar a verificação.
 
 ### `server/server.crt` e `server/server.key`
 
-`server.crt` é o certificado público DER usado pelo cliente como pin.
+`server.crt` é a identidade RSA interna DER usada pelo cliente como pin;
+ela é separada do certificado TLS público configurado na implantação.
 `server.key` é a chave privada RSA correspondente, em PEM. A chave privada não
 deve ser enviada aos clientes nem compartilhada. O `.gitignore` exclui
 `server/server.key` do controle de versão, mas ainda é necessário verificar
@@ -121,6 +138,7 @@ identidade silenciosamente.
 - `tests/test_client.py`: testes do núcleo criptográfico, framing e handshake.
 - `server/test_server.py`: testes de integração entre `NetworkClient` e o
   servidor real, iniciando-o em uma porta local temporária.
+- `tests/test_oidc_auth.py`: testes das regras de validação de claims OIDC.
 - `demo.py`: simulação criptográfica em memória, sem conexão TCP nem servidor.
 - `README.md`: comandos gerais de instalação, execução e testes.
 - `server/README.md`: operação do servidor.
@@ -276,8 +294,9 @@ de replay fica com o destinatário, que pode autenticar a mensagem.
 
 ## 7. O que o servidor consegue ver
 
-Embora não possa ler o conteúdo cifrado, o servidor vê metadados necessários
-para encaminhar e validar frames:
+TLS esconde o tráfego e seus metadados de observadores entre cliente e
+servidor. O próprio servidor ainda vê metadados necessários para encaminhar e
+validar frames:
 
 - IDs do remetente e destinatário;
 - tamanho do frame;
@@ -292,8 +311,13 @@ metadados.
 - **Confiança no servidor:** controles assinados protegem anúncios contra
   adulteração por terceiros, mas o servidor é o diretório confiável. Um servidor
   malicioso pode anunciar uma chave falsa e assinar o anúncio.
-- **Identidade de usuário:** UUID não é uma credencial. O protocolo não prova
-  qual pessoa controla um cliente.
+- **Identidade de usuário:** OIDC autentica uma conta Google com e-mail
+  verificado; não prova nome civil nem identidade fora do Google.
+- **TLS:** proteção requer certificado válido para o hostname e renovação
+  operacional do certificado da AC. TLS não oculta metadados do servidor.
+- **OAuth:** o servidor depende do `TP4_GOOGLE_CLIENT_ID` correto e da
+  disponibilidade das chaves JWKS do Google. O JSON de credenciais OAuth é de
+  configuração local, não deve ser enviado no repositório.
 - **Pin:** a segurança do handshake depende da distribuição inicial confiável
   de `server.crt`.
 - **Salt compartilhado por par:** os membros usam o mesmo salt anunciado pelo
@@ -331,12 +355,18 @@ python demo.py
 Executar o servidor e abrir clientes interativos em terminais separados:
 
 ```powershell
+# Configure no servidor as variáveis TP4_TLS_CERT_FILE,
+# TP4_TLS_KEY_FILE e TP4_GOOGLE_CLIENT_ID.
 python -m server.servidor
-python chat_client.py
+python chat_client.py --host chat.seudominio.com --oauth-client credentials.json
 ```
 
 Use `/peers` para listar os IDs conectados, `/send UUID mensagem` para enviar e
-`/quit` para sair. Para outro servidor, use `--host`, `--port` e `--pin`.
+`/quit` para sair. O arquivo `credentials.json` deve ser um cliente OAuth
+**Desktop app** criado no Google Cloud; configure a conta como usuário de teste
+na tela de consentimento, se o app ainda estiver em modo de teste. O servidor
+precisa de um certificado Let's Encrypt válido para `chat.seudominio.com`.
+Para outro servidor, use `--host`, `--port`, `--pin` e, em teste local, `--ca-file`.
 
 Executar todos os testes:
 
@@ -359,6 +389,8 @@ Os testes unitários verificam:
 - reconexão com novas chaves;
 - framing fragmentado, concatenado, incompleto, inválido e timeout;
 - certificado pinado e assinatura correta/incorreta.
+- validação de `iss`, `aud`, `iat`, nonce, `email_verified` e perfil OIDC.
+- Authorization Code + PKCE, incluindo `state`, nonce e troca do código.
 
 Os testes integrados verificam:
 
@@ -368,6 +400,9 @@ Os testes integrados verificam:
 - rejeição de replay sem envenenar o estado;
 - encerramento de conexão após tentativa de falsificar o remetente;
 - fechamento seguro diante de framing inválido.
+- TLS 1.3 com validação da CA e hostname;
+- rejeição de conexões TLS 1.2;
+- rejeição de token OIDC inválido antes do registro do UUID.
 
 Um teste automatizado não substitui a demonstração oral nem prova segurança
 formal; ele registra que cenários específicos foram executados com sucesso.
@@ -393,6 +428,12 @@ formal; ele registra que cenários específicos foram executados com sucesso.
 | Reconexão com o mesmo UUID | Atendido | Sessão ativa duplicada é rejeitada; após desconexão, handshake novo gera chave X25519 e salt novos. O controle assinado atualiza os peers. |
 | Política de logs | Atendida | Logs não exibem endereços de rede, chave privada, segredo ECDH, salts, nonces nem conteúdo das mensagens; registram eventos, IDs abreviados, tamanhos e razões de rejeição. |
 | Apresentação com clientes interativos | Disponível | `chat_client.py` permite conectar clientes em terminais separados e trocar mensagens. |
+| TLS 1.3 obrigatório e validação de hostname | Atendido | Cliente usa CAs do sistema, checa hostname e servidor recusa qualquer conexão que não seja TLS 1.3. |
+| Certificado público de AC / Let's Encrypt | Configuração de implantação | Servidor exige os arquivos de certificado e chave configurados por `TP4_TLS_CERT_FILE` e `TP4_TLS_KEY_FILE`; é necessário emitir para o domínio público. |
+| OAuth Authorization Code + PKCE | Atendido | O cliente abre o navegador, usa `state`, nonce e PKCE S256; requer credenciais Desktop app do Google Cloud. |
+| Validação OIDC via JWKS, iss/aud/exp/iat/nonce | Atendido | Servidor usa PyJWT e o endpoint JWKS oficial do Google, verifica assinatura e claims, exige `email_verified` e rejeita tokens antigos. |
+| Associação Google à sessão | Atendido | `google_sub`, e-mail verificado e nome ficam associados à sessão em memória; não são incluídos nos logs. |
+| Integração sem alterar E2E | Atendido | OIDC e TLS acontecem antes do registro TP3; X25519, HKDF, AES-GCM e anti-replay permanecem no fluxo E2E. |
 
 O PDF pede `pk_server` em raw bytes, mas não especifica uma codificação raw
 para chaves RSA; também não esclarece qual salt de handshake deve ser usado
@@ -415,8 +456,8 @@ serialização ou política de salt.
 7. Mostrar o replay e o framing inválido e explicar quem os rejeita.
 8. Explicar o pin do certificado, a assinatura dos controles e a necessidade
    de proteger a chave privada.
-9. Declarar os limites: metadados visíveis, confiança no servidor como diretório,
-    ausência de autenticação humana e ratchet.
+9. Declarar os limites: metadados ainda visíveis ao servidor, confiança no
+    servidor como diretório e ausência de ratchet.
 
 Os comandos principais para rodar a suíte integrada são:
 

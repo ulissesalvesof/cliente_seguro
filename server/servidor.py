@@ -3,7 +3,10 @@ import asyncio
 import contextlib
 import datetime
 import hashlib
+import json
 import os
+import secrets
+import ssl
 import struct
 import uuid
 from pathlib import Path
@@ -15,11 +18,13 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa, utils, x2551
 from cryptography.x509.oid import NameOID
 
 from crypto_client import AuthenticationError, ProtocolError
+from oidc_auth import verify_google_id_token
 from server_auth import (
     PEER_DOWN,
     PEER_UP,
     sign_peer_control,
 )
+from tls_config import create_server_context
 
 SERVER_HOST = os.environ.get('TP3_HOST', '127.0.0.1')
 SERVER_PORT = int(os.environ.get('TP3_PORT', '8888'))
@@ -30,6 +35,12 @@ MIN_E2E_FRAME = 68
 MAX_E2E_FRAME = 4164
 MAX_HANDSHAKE_FRAME = 48
 HANDSHAKE_TIMEOUT = 15
+AUTH_TIMEOUT = 300
+MAX_AUTH_FRAME = 16 * 1024
+TLS_CERT_FILE = Path(os.environ.get(
+    'TP4_TLS_CERT_FILE', str(Path(__file__).resolve().with_name('fullchain.pem'))))
+TLS_KEY_FILE = Path(os.environ.get(
+    'TP4_TLS_KEY_FILE', str(Path(__file__).resolve().with_name('privkey.pem'))))
 CERT_FILE = Path(__file__).resolve().with_name('server.crt')
 KEY_FILE = Path(__file__).resolve().with_name('server.key')
 
@@ -130,6 +141,51 @@ async def _write_session(session: dict[str, Any], body: bytes):
         await session['writer'].drain()
 
 
+async def authenticate_connection(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+        token_validator=verify_google_id_token) -> dict[str, str]:
+    nonce = secrets.token_urlsafe(32)
+    challenge = json.dumps(
+        {'type': 'oidc_challenge', 'nonce': nonce},
+        separators=(',', ':'),
+    ).encode('utf-8')
+    writer.write(_pack_frame(challenge))
+    await writer.drain()
+
+    try:
+        request = json.loads(await _read_frame(
+            reader, MAX_AUTH_FRAME, timeout=AUTH_TIMEOUT))
+        token = request['id_token']
+        if set(request) != {'id_token'} or not isinstance(token, str):
+            raise AuthenticationError('Requisição OIDC inválida')
+        profile = await asyncio.to_thread(token_validator, token, nonce)
+        if (not isinstance(profile, dict)
+                or not all(isinstance(profile.get(field), str) and profile[field]
+                           for field in ('sub', 'email'))):
+            raise AuthenticationError('Claims OIDC inválidas')
+    except (AuthenticationError, KeyError, TypeError, UnicodeDecodeError,
+            json.JSONDecodeError, ProtocolError) as exc:
+        response = json.dumps(
+            {'ok': False, 'error': 'Autenticação Google rejeitada'},
+            separators=(',', ':'),
+        ).encode('utf-8')
+        writer.write(_pack_frame(response))
+        await writer.drain()
+        if isinstance(exc, ProtocolError):
+            raise
+        raise AuthenticationError('Autenticação Google rejeitada') from exc
+
+    response = json.dumps({
+        'ok': True,
+        'sub': profile['sub'],
+        'email': profile['email'],
+        'name': profile.get('name', ''),
+    }, separators=(',', ':')).encode('utf-8')
+    writer.write(_pack_frame(response))
+    await writer.drain()
+    return profile
+
+
 def _sign_handshake(private_key: rsa.RSAPrivateKey, public_key_der: bytes,
                     client_key: bytes, client_id: bytes, salt: bytes) -> bytes:
     digest = hashlib.sha256(public_key_der + client_key + client_id + salt).digest()
@@ -190,7 +246,8 @@ async def notify_peers_and_share_keys(new_client_id: bytes,
 
 async def perform_handshake(reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
                             private_key: rsa.RSAPrivateKey,
-                            cert: x509.Certificate) -> bytes:
+                            cert: x509.Certificate,
+                            profile: dict[str, str]) -> bytes:
     registration = await _read_frame(reader, MAX_HANDSHAKE_FRAME,
                                      MAX_HANDSHAKE_FRAME)
     client_id, client_key = registration[:16], registration[16:]
@@ -226,6 +283,9 @@ async def perform_handshake(reader: asyncio.StreamReader, writer: asyncio.Stream
         sessions[client_id] = {
             'writer': writer,
             'public_key': client_key,
+            'google_sub': profile['sub'],
+            'email': profile['email'],
+            'name': profile.get('name', ''),
             'seq_send': 0,
             'salt': salt,
             'write_lock': asyncio.Lock(),
@@ -273,11 +333,13 @@ async def _remove_session(client_id: bytes, writer: asyncio.StreamWriter,
 
 
 async def client_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
-                         private_key: rsa.RSAPrivateKey, cert: x509.Certificate):
+                         private_key: rsa.RSAPrivateKey, cert: x509.Certificate,
+                         token_validator=verify_google_id_token):
     client_id = None
     _log('*', 'Nova conexão recebida.')
     try:
-        client_id = await perform_handshake(reader, writer, private_key, cert)
+        profile = await authenticate_connection(reader, writer, token_validator)
+        client_id = await perform_handshake(reader, writer, private_key, cert, profile)
         async with session_lock:
             await notify_peers_and_share_keys(client_id, private_key)
         await handle_e2e_traffic(reader, client_id)
@@ -303,12 +365,17 @@ async def client_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWri
 
 
 async def main(host: str = SERVER_HOST, port: int = SERVER_PORT):
+    try:
+        tls_context = create_server_context(TLS_CERT_FILE, TLS_KEY_FILE)
+    except (OSError, ssl.SSLError) as exc:
+        raise RuntimeError(
+            f'Certificado TLS inválido ou inacessível: {TLS_CERT_FILE}') from exc
     private_key, cert = load_or_generate_server_identity()
     server = await asyncio.start_server(
         lambda reader, writer: client_handler(reader, writer, private_key, cert),
-        host, port,
+        host, port, ssl=tls_context,
     )
-    _log('+', f'Servidor ativo em {host}:{port}.')
+    _log('+', f'Servidor TLS 1.3 ativo em {host}:{port}.')
     async with server:
         await server.serve_forever()
 
