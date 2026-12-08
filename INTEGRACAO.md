@@ -1,10 +1,28 @@
-# Protocolo cliente-servidor implementado
+# Protocolo TLS/OIDC e cliente-servidor implementado
 
 Este documento descreve o formato atualmente usado por `network_client.py` e
 `server/servidor.py`. O prefixo TCP uint32 big-endian conta apenas os bytes do
 corpo. Todos os comprimentos são validados antes de ler o campo/corpo.
 
 ## Registro e handshake
+
+Antes do registro TP3, a conexão TCP negocia TLS 1.3. O cliente usa a cadeia
+confiável do sistema operacional e valida o hostname indicado em `--host`.
+TLS é obrigatório; não há modo plaintext.
+
+O servidor envia um desafio nonce dentro de TLS. O cliente usa o nonce no fluxo
+Google Authorization Code + PKCE S256 com scopes `openid email profile`, e
+devolve somente o ID Token. O servidor valida assinatura via JWKS do Google,
+`iss`, `aud`, `exp`, `iat` recente, nonce e `email_verified`. O registro TP3 só
+é aceito após essa validação; o token deve ter sido emitido nos últimos
+10 minutos. `google_sub` e e-mail verificado são associados
+à sessão em memória, sem serem gravados em logs.
+
+O ID do cliente OAuth (aplicação) não é o UUIDv4 interno do protocolo TP3.
+Configure `TP4_GOOGLE_CLIENT_ID` no servidor e use no cliente o JSON de
+credenciais OAuth **Desktop app** criado no Google Cloud.
+
+Após a aprovação OIDC, os frames seguintes trafegam pelo túnel TLS.
 
 1. Cliente envia um frame de 48 bytes: `client_id(16) || pk_client_X25519(32)`.
 2. Servidor responde em um frame:
@@ -64,22 +82,28 @@ Frame E2E:
 ## Fluxo e testes
 
 Execute `python -m server.servidor` para iniciar o servidor e use
-`NetworkClient.connect(host, port, pinned_certificate)` para conectar um cliente.
+`NetworkClient.connect(host, port, pinned_certificate, oauth_client_file=...)`
+para conectar um cliente com credenciais OAuth Desktop app.
 `receive_event()` produz anúncios de peer, remoções ou mensagens autenticadas;
 `send(peer_id, plaintext_bytes)` cifra e envia.
 
 Para conversar em terminais separados, inicie o servidor e execute
-`python chat_client.py` em cada terminal. O certificado do servidor é usado
-como pin por padrão; comandos: `/peers`, `/send UUID mensagem` e `/quit`.
+`python chat_client.py --host chat.seudominio.com --oauth-client credentials.json`
+em cada terminal. O certificado RSA interno do servidor é usado como pin por
+padrão; comandos: `/peers`, `/send UUID mensagem` e `/quit`.
 
 `python -m unittest discover -v` executa testes unitários e de integração,
 incluindo pin/assinatura, troca E2E, bitflip, replay, spoofing, reconexão e
-framing inválido.
+framing inválido. Os testes de integração usam certificados locais confiados
+explicitamente e um validador OIDC simulado; os testes de claims não fazem
+login real nem chamadas de rede às JWKS.
 
 ## Limites do modelo
 
 O servidor é um diretório confiável: assinaturas impedem adulteração dos
 controles por terceiros, mas um servidor malicioso ainda pode anunciar chaves
 falsas. O certificado precisa ser distribuído e pinado por canal confiável.
-O protocolo não autentica usuários, não esconde metadados e não implementa
-ratchet ou persistência.
+OIDC autentica a conta Google, não prova nome civil nem identidade fora do
+Google. TLS protege os metadados contra observadores da rede, mas o servidor
+continua vendo os metadados necessários ao roteamento. O protocolo não
+implementa ratchet ou persistência.

@@ -1,6 +1,7 @@
 """Small terminal interface for demonstrating the E2E TCP client."""
 import argparse
 import asyncio
+import os
 import uuid
 from pathlib import Path
 
@@ -32,11 +33,15 @@ async def receive_events(client: NetworkClient, stop: asyncio.Event):
                 print(f'\n[{sender}] {message}')
 
 
-async def run_chat(host: str, port: int, pin_path: Path):
+async def run_chat(host: str, port: int, pin_path: Path,
+                   oauth_client_path: Path, ca_path: Path | None):
     pin = pin_path.read_bytes()
-    client = await NetworkClient.connect(host, port, pin)
+    client = await NetworkClient.connect(
+        host, port, pin, oauth_client_file=oauth_client_path,
+        ca_file=ca_path)
     stop = asyncio.Event()
     receive_task = asyncio.create_task(receive_events(client, stop))
+    print(f'Autenticado como {client.auth["email"]}')
     print(f'Conectado. Seu ID: {client.client.client_id}')
     print('Comandos: /peers | /send UUID mensagem | /quit')
 
@@ -80,7 +85,8 @@ async def run_chat(host: str, port: int, pin_path: Path):
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Cliente de chat E2E para demonstração TP3.')
+    parser = argparse.ArgumentParser(
+        description='Cliente de chat E2E com TLS 1.3 e login Google OIDC.')
     parser.add_argument('--host', default='127.0.0.1')
     parser.add_argument('--port', type=int, default=8888)
     parser.add_argument(
@@ -89,9 +95,23 @@ def main():
         default=Path(__file__).resolve().parent / 'server' / 'server.crt',
         help='Caminho do certificado público pinado (DER ou PEM).',
     )
+    parser.add_argument(
+        '--oauth-client',
+        type=Path,
+        default=Path(os.environ['TP4_GOOGLE_OAUTH_CLIENT_FILE'])
+        if os.environ.get('TP4_GOOGLE_OAUTH_CLIENT_FILE') else None,
+        help='JSON de credenciais OAuth do tipo Desktop app baixado do Google.',
+    )
+    parser.add_argument(
+        '--ca-file', type=Path,
+        help='CA adicional para ambiente de teste; nunca desativa verificação TLS.',
+    )
     args = parser.parse_args()
+    if args.oauth_client is None:
+        parser.error('informe --oauth-client ou configure TP4_GOOGLE_OAUTH_CLIENT_FILE')
     try:
-        asyncio.run(run_chat(args.host, args.port, args.pin))
+        asyncio.run(run_chat(
+            args.host, args.port, args.pin, args.oauth_client, args.ca_file))
     except (ConnectionError, OSError, ProtocolError) as exc:
         parser.exit(1, f'Falha ao conectar ou executar o cliente: {exc}\n')
 
