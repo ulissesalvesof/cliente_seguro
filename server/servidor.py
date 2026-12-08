@@ -1,4 +1,3 @@
-"""Authenticated rendezvous and opaque E2E relay for TP3."""
 import asyncio
 import contextlib
 import datetime

@@ -54,12 +54,7 @@ class Client:
         self.peers: dict[uuid.UUID, Peer] = {}
 
     def add_peer(self, peer_id: uuid.UUID, public_key: bytes, salt: bytes):
-        """Somente chamar com registro autenticado e fresco vindo do adaptador.
-
-        Salt de 16 bytes deve ser o MESMO nos dois lados do par. Uma sessão
-        instalada não pode ser sobrescrita: isso zeraria os contadores.
-        Para renovação, fechar a sessão local e gerar novo Client.
-        """
+       
         if self._private is None:
             raise ProtocolError('Sessão encerrada')
         if peer_id == self.client_id or peer_id.version != 4:
