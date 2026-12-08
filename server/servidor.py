@@ -165,6 +165,9 @@ async def authenticate_connection(
             raise AuthenticationError('Claims OIDC inválidas')
     except (AuthenticationError, KeyError, TypeError, UnicodeDecodeError,
             json.JSONDecodeError, ProtocolError) as exc:
+        cause = exc.__cause__
+        reason = type(cause).__name__ if cause is not None else str(exc)
+        _log('!', f'Autenticação OIDC rejeitada: {reason}.')
         response = json.dumps(
             {'ok': False, 'error': 'Autenticação Google rejeitada'},
             separators=(',', ':'),

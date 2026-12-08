@@ -158,10 +158,13 @@ def verify_google_id_token(id_token: str, expected_nonce: str,
             algorithms=['RS256'],
             audience=audience,
             issuer=('accounts.google.com', 'https://accounts.google.com'),
+            leeway=60,
             options={'require': ['exp', 'iat', 'iss', 'aud', 'sub']},
         )
     except (jwt.PyJWTError, urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise AuthenticationError('ID Token Google inválido') from exc
+        reason = type(exc).__name__
+        raise AuthenticationError(
+            f'ID Token Google inválido ({reason})') from exc
 
     issuer = claims.get('iss')
     if issuer not in ('accounts.google.com', 'https://accounts.google.com'):

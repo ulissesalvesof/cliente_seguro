@@ -52,6 +52,7 @@ class GoogleTokenValidationTests(unittest.TestCase):
         self.assertEqual(decode.call_args.args[0], 'signed.jwt')
         self.assertIs(decode.call_args.args[1], signing_key)
         self.assertEqual(decode.call_args.kwargs['algorithms'], ['RS256'])
+        self.assertEqual(decode.call_args.kwargs['leeway'], 60)
         self.assertEqual(
             decode.call_args.kwargs['audience'],
             'app-id.apps.googleusercontent.com',
